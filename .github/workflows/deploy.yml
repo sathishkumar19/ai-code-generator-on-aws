@@ -1,0 +1,245 @@
+# ──────────────────────────────────────────────────────────────────────────────
+# Deploy section4_code_generation_guide.html → AWS S3 + CloudFront
+#
+# Required GitHub Secrets (Settings → Secrets and variables → Actions):
+#   AWS_ACCESS_KEY_ID      IAM user access key
+#   AWS_SECRET_ACCESS_KEY  IAM user secret key
+#
+# Required GitHub Environment (Settings → Environments → production):
+#   Create the "production" environment; optionally add required reviewers
+#   to gate the Apply job.
+#
+# Pipeline flow:
+#   validate (+ checkov) → plan → apply → deploy-html (boto3)
+# ──────────────────────────────────────────────────────────────────────────────
+
+name: Deploy to AWS
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+env:
+  TF_VERSION:     "1.9.0"
+  PYTHON_VERSION: "3.12"
+  AWS_REGION:     "us-east-1"
+  TF_WORKING_DIR: "iac"
+
+# ── Reusable venv setup (copied into each job that needs Python) ──────────────
+# GitHub Actions jobs run on fresh runners, so the venv is rebuilt per job.
+# actions/cache restores it instantly when requirements.txt hasn't changed.
+
+# ── Job: validate ─────────────────────────────────────────────────────────────
+jobs:
+  validate:
+    name: Validate (fmt + validate + checkov)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── Python venv ──
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache virtual environment
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: venv-${{ runner.os }}-
+
+      - name: Install dependencies into venv
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip --quiet
+          pip install -r requirements.txt --quiet
+          echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+      # ── Terraform ──
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: Terraform Format Check
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform fmt -check -recursive
+
+      - name: Terraform Validate
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform validate
+
+      # checkov is installed inside the venv (via requirements.txt)
+      - name: Checkov — Terraform security scan
+        run: checkov -d ${{ env.TF_WORKING_DIR }} --framework terraform --soft-fail
+
+# ── Job: plan ─────────────────────────────────────────────────────────────────
+  plan:
+    name: Terraform Plan
+    runs-on: ubuntu-latest
+    needs: validate
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: Terraform Plan
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform plan -out=tfplan
+
+      - name: Upload plan artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name:           tfplan-${{ github.sha }}
+          path:           ${{ env.TF_WORKING_DIR }}/tfplan
+          retention-days: 1
+
+# ── Job: apply ────────────────────────────────────────────────────────────────
+  apply:
+    name: Terraform Apply
+    runs-on: ubuntu-latest
+    needs: plan
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    environment: production    # configure required reviewers here in GitHub Settings
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Terraform
+        uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false   # required for clean `terraform output` reads
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Download plan artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: tfplan-${{ github.sha }}
+          path: ${{ env.TF_WORKING_DIR }}
+
+      - name: Terraform Init
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform init
+
+      - name: Terraform Apply
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: terraform apply -auto-approve tfplan
+
+      # Save outputs as plain files — consumed by deploy-html via Python
+      - name: Export Terraform outputs
+        working-directory: ${{ env.TF_WORKING_DIR }}
+        run: |
+          terraform output -raw s3_bucket_name             > ../s3_bucket_name.txt
+          terraform output -raw cloudfront_distribution_id > ../cf_distribution_id.txt
+          terraform output -raw cloudfront_url             > ../cf_url.txt
+          echo "CloudFront URL: $(cat ../cf_url.txt)"
+
+      - name: Upload Terraform outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: tf-outputs-${{ github.sha }}
+          path: |
+            s3_bucket_name.txt
+            cf_distribution_id.txt
+            cf_url.txt
+          retention-days: 1
+
+# ── Job: deploy-html ──────────────────────────────────────────────────────────
+  deploy-html:
+    name: Deploy HTML (boto3)
+    runs-on: ubuntu-latest
+    needs: apply
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # ── Python venv ──
+      - name: Set up Python ${{ env.PYTHON_VERSION }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Cache virtual environment
+        uses: actions/cache@v4
+        with:
+          path: .venv
+          key: venv-${{ runner.os }}-${{ hashFiles('requirements.txt') }}
+          restore-keys: venv-${{ runner.os }}-
+
+      - name: Install dependencies into venv
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install --upgrade pip --quiet
+          pip install -r requirements.txt --quiet
+          echo "${{ github.workspace }}/.venv/bin" >> $GITHUB_PATH
+
+      # ── AWS ──
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          aws-access-key-id:     ${{ secrets.AWS_ACCESS_KEY_ID }}
+          aws-secret-access-key: ${{ secrets.AWS_SECRET_ACCESS_KEY }}
+          aws-region:            ${{ env.AWS_REGION }}
+
+      - name: Download Terraform outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: tf-outputs-${{ github.sha }}
+
+      # deploy_html.py uses boto3 — no shell quoting needed for the "(1)" filename
+      - name: Deploy HTML via Python (boto3)
+        env:
+          S3_BUCKET_NAME:      ${{ env.S3_BUCKET_NAME }}
+          CF_DISTRIBUTION_ID:  ${{ env.CF_DISTRIBUTION_ID }}
+          CF_URL:              ${{ env.CF_URL }}
+        run: |
+          export S3_BUCKET_NAME=$(cat s3_bucket_name.txt)
+          export CF_DISTRIBUTION_ID=$(cat cf_distribution_id.txt)
+          export CF_URL=$(cat cf_url.txt)
+          python scripts/deploy_html.py

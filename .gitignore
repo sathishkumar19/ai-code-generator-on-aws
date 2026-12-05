@@ -1,0 +1,21 @@
+# Python virtual environment
+.venv/
+venv/
+__pycache__/
+*.pyc
+*.pyo
+
+# Terraform
+iac/.terraform/
+iac/.terraform.lock.hcl
+iac/*.tfplan
+iac/*.tfstate
+iac/*.tfstate.backup
+iac/crash.log
+
+# CI artifacts
+*.txt.ci
+tf-outputs/
+
+# OS
+.DS_Store
