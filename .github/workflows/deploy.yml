@@ -242,4 +242,5 @@ jobs:
           export S3_BUCKET_NAME=$(cat s3_bucket_name.txt)
           export CF_DISTRIBUTION_ID=$(cat cf_distribution_id.txt)
           export CF_URL=$(cat cf_url.txt)
-          python scripts/deploy_html.py
+          export HTML_SOURCE="docs/section4_code_generation_guide (1).html"
+          python iac/scripts/deploy_html.py

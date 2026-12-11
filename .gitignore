@@ -4,6 +4,9 @@ venv/
 __pycache__/
 *.pyc
 *.pyo
+*.pyd
+dist/
+*.egg-info/
 
 # Terraform
 iac/.terraform/
@@ -12,10 +15,18 @@ iac/*.tfplan
 iac/*.tfstate
 iac/*.tfstate.backup
 iac/crash.log
+iac/dist/
 
 # CI artifacts
 *.txt.ci
 tf-outputs/
+s3_bucket_name.txt
+cf_distribution_id.txt
+cf_url.txt
+
+# Pre-commit
+.secrets.baseline
 
 # OS
 .DS_Store
+Thumbs.db
